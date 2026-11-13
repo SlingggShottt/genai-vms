@@ -3,20 +3,22 @@
     .venv/bin/python deploy/demo/video/assemble.py [scene-id ...]      # default: every scene in out/ (name order)
 
 Scenes are encoded first when their demo.mp4 is missing or older than the recording. Output:
-out/final/GenAI-VMS-demo.mp4, .srt (captions, soft subtitles) and narration.md (the same captions
+out/final/<name>.mp4, .srt (captions, soft subtitles) and narration.md (the same captions
 with timestamps, to read aloud if you want to add your own voice-over).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE / "out"
+OUT = HERE / os.environ.get("VIDEO_OUT", "out")
+NAME = os.environ.get("FINAL_NAME", "GenAI-VMS-demo")
 PY = sys.executable
 
 
@@ -31,7 +33,7 @@ def short(sec: float) -> str:
 
 def main() -> None:
     wanted = sys.argv[1:]
-    scenes = sorted(d for d in OUT.iterdir() if d.is_dir() and (d / "timeline.json").exists() and d.name[:2].isdigit())
+    scenes = sorted(d for d in OUT.iterdir() if d.is_dir() and (d / "timeline.json").exists() and re.match(r"c?\d\d-", d.name))
     if wanted:
         scenes = [d for d in scenes if any(d.name.startswith(w) for w in wanted)]
     names = []
@@ -45,11 +47,14 @@ def main() -> None:
 
     final = OUT / "final"
     final.mkdir(exist_ok=True)
-    (final / "list.txt").write_text("".join(f"file '{d.name}/demo.mp4'\n" for d in names).replace("file '", "file '../"))
+    # the concat FILTER (not the demuxer) so every scene keeps its own timestamps, whatever its encoder settings
+    inputs = " ".join(f"-i ../{d.name}/demo.mp4" for d in names)
+    chain = "".join(f"[{i}:v]" for i in range(len(names))) + f"concat=n={len(names)}:v=1:a=0,fps=30,format=yuv420p[v]"
     subprocess.run(
         ["sg", "docker", "-c",
          f"docker run --rm -v '{OUT}':/work -w /work/final --entrypoint ffmpeg genai-vms-camera-sim "
-         f"-hide_banner -loglevel error -y -f concat -safe 0 -i list.txt -c copy -movflags +faststart GenAI-VMS-demo.mp4"],
+         f"-hide_banner -loglevel error -y {inputs} -filter_complex '{chain}' -map '[v]' "
+         f"-c:v libx264 -preset {os.environ.get('PRESET', 'medium')} -crf 20 -movflags +faststart {NAME}.mp4"],
         check=True,
     )
 
@@ -74,10 +79,10 @@ def main() -> None:
             srt.append(f"{n}\n{stamp(offset + secs(a))} --> {stamp(offset + secs(b))}\n{text}\n")
             script.append(f"- **{short(offset + secs(a))}** {text.replace(chr(10), ' - ')}\n")
         offset += dur
-    (final / "GenAI-VMS-demo.srt").write_text("\n".join(srt))
+    (final / f"{NAME}.srt").write_text("\n".join(srt))
     (final / "narration.md").write_text("".join(script))
-    size = (final / "GenAI-VMS-demo.mp4").stat().st_size / 1e6
-    print(f"wrote {final / 'GenAI-VMS-demo.mp4'}  {short(offset)} min, {size:.0f} MB")
+    size = (final / f"{NAME}.mp4").stat().st_size / 1e6
+    print(f"wrote {final / (NAME + '.mp4')}  {short(offset)} min, {size:.0f} MB")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ const OVERLAY = () => {
     border:3px solid #2563eb;animation:__rip .55s ease-out forwards}
   @keyframes __rip{to{transform:scale(2.8);opacity:0}}
   #__slide{position:fixed;inset:0;z-index:2147483645;background:#f8fafc;display:none;flex-direction:column;align-items:center;
-    justify-content:center;gap:16px;padding:24px 60px 130px;color:#0f172a;font-family:system-ui,sans-serif;text-align:center}
+    justify-content:center;gap:16px;padding:24px 60px ${window.__NOCAP ? 36 : 130}px;color:#0f172a;font-family:system-ui,sans-serif;text-align:center}
   #__slide h1{margin:0;font:800 46px/1.1 system-ui,sans-serif}
   #__slide p{margin:0;font:400 28px/1.4 system-ui,sans-serif;color:#334155;max-width:1400px}
   #__slide svg{width:1700px;height:auto;max-height:800px;background:#fff;border:1px solid #e2e8f0;border-radius:12px}
@@ -98,7 +98,7 @@ const OVERLAY = () => {
   else make();
 };
 
-export async function startRecording({ outDir, width = 1920, height = 1080, headless = true, storageState }) {
+export async function startRecording({ outDir, width = 1920, height = 1080, headless = true, storageState, domCaption = true, quality = 92 }) {
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(outDir, 'frames'), { recursive: true });
   const browser = await chromium.launch({
@@ -107,11 +107,12 @@ export async function startRecording({ outDir, width = 1920, height = 1080, head
     args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', '--force-device-scale-factor=1'],
   });
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, ...(storageState ? { storageState } : {}) });
+  if (!domCaption) await context.addInitScript(() => { window.__NOCAP = true; }); // captions are burned in by encode.py, in a bar below the picture
   await context.addInitScript(OVERLAY);
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
 
-  const tl = { width, height, frames: [], captions: [], speed: [], marks: [] };
+  const tl = { width, height, frames: [], captions: [], speed: [], marks: [], bar: domCaption ? 0 : 80 };
   let n = 0;
   cdp.on('Page.screencastFrame', ({ data, metadata, sessionId }) => {
     const i = n++;
@@ -119,7 +120,7 @@ export async function startRecording({ outDir, width = 1920, height = 1080, head
     tl.frames.push([i, metadata?.timestamp ?? now()]);
     cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
   });
-  await cdp.send('Page.startScreencast', { format: 'jpeg', quality: 92, maxWidth: width, maxHeight: height, everyNthFrame: 1 });
+  await cdp.send('Page.startScreencast', { format: 'jpeg', quality, maxWidth: width, maxHeight: height, everyNthFrame: 1 });
 
   const save = () => fs.writeFileSync(path.join(outDir, 'timeline.json'), JSON.stringify(tl));
   const saver = setInterval(save, 15000);
@@ -132,10 +133,10 @@ export async function startRecording({ outDir, width = 1920, height = 1080, head
     /** caption: big line + optional small line */
     async cap(title, sub = '') {
       tl.captions.push({ t: now(), title: title ?? '', sub });
-      await page.evaluate(([t, s]) => window.__cap(t, s), [title, sub]);
+      if (domCaption) await page.evaluate(([t, s]) => window.__cap(t, s), [title, sub]);
     },
     async badge(text) {
-      await page.evaluate((t) => window.__badge(t), text);
+      if (domCaption) await page.evaluate((t) => window.__badge(t), text);
     },
     /** everything between speedStart and speedEnd is shown `factor` times faster in the final video */
     async speedStart(factor = 8, label) {
