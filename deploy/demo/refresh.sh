@@ -14,6 +14,9 @@
 #   CAMERA_PREFIX    cameras in config/cameras.yaml + the API to enable for the run and disable after
 #                    (default bus-); the retrieval benchmark uses MANIFEST=ml/datasets/raw/meva/
 #                    camera_sim.meva-ex.yaml CAMERA_PREFIX=meva-ex RUN_GATE=0 (ml/evaluation/retrieval)
+#   SKIP_REPLAY      1 = do not record anything: re-run perception over segments that are already
+#                    recorded (reset the `perception` consumer group's offsets first) and judge them
+#   MIN_FREE_GB      refuse to start with less free disk than this (default 8)
 #   RUN_GATE         0 = record and index only: no events service, so no candidates, events or alerts
 #   GATE_TIMEOUT     give up waiting for the gate after this many seconds (default 3600)
 #   VMS_RETRIEVAL_ARCHIVE_SINCE   floor for search once the stack restarts (default: today 00:00 UTC)
@@ -45,6 +48,8 @@ GATE_TIMEOUT="${GATE_TIMEOUT:-3600}"
 MEVA_MANIFEST="${MANIFEST:-ml/datasets/raw/meva/camera_sim.meva.yaml}"
 CAMERA_PREFIX="${CAMERA_PREFIX:-bus-}"
 RUN_GATE="${RUN_GATE:-1}"
+MIN_FREE_GB="${MIN_FREE_GB:-8}"
+SKIP_REPLAY="${SKIP_REPLAY:-0}"
 SIM_MANIFEST="config/camera_sim.yaml"
 SIM_BACKUP="$RUN/camera_sim.yaml.before-refresh"
 COMPOSE_CMD="docker compose --env-file .env -f deploy/compose/docker-compose.yml"
@@ -134,7 +139,7 @@ done
 port_up 8000 || die "the API is not up on :8000 (deploy/demo/start.sh)"
 [ -x "$OLLAMA_BIN" ] || die "Ollama not found at $OLLAMA_BIN (set OLLAMA_BIN)"
 free_gb="$(df -BG --output=avail / | tail -1 | tr -dc 0-9)"
-[ "$free_gb" -ge 8 ] || die "only ${free_gb} GB free on / (need 8)"
+[ "$free_gb" -ge "$MIN_FREE_GB" ] || die "only ${free_gb} GB free on / (need $MIN_FREE_GB)"
 backlog="$(sql "select count(*) from events.candidates c where c.end_ts > now() - interval '6 hours' and not exists (select 1 from events.events e where e.id = c.id)")"
 echo "  ok: clips present, containers up, API up, ${free_gb} GB free"
 echo "  undecided candidates from the last 6 h: $backlog (the gate judges high severity first, then oldest)"
@@ -171,11 +176,15 @@ stop_group reasoning
 unload_models
 
 say "2/6 Cameras and simulator manifest"
-set_cameras true
-[ -f "$SIM_BACKUP" ] || cp "$SIM_MANIFEST" "$SIM_BACKUP"
-cp "$MEVA_MANIFEST" "$SIM_MANIFEST"
-if [ "$WITH_CAM01" = 1 ]; then
-  printf '  - id: cam01\n    file: ml/datasets/demo/cam01_lite.mp4\n    start_offset_s: 0.0\n' >>"$SIM_MANIFEST"
+if [ "$SKIP_REPLAY" != 1 ]; then
+  set_cameras true
+  [ -f "$SIM_BACKUP" ] || cp "$SIM_MANIFEST" "$SIM_BACKUP"
+  cp "$MEVA_MANIFEST" "$SIM_MANIFEST"
+  if [ "$WITH_CAM01" = 1 ]; then
+    printf '  - id: cam01\n    file: ml/datasets/demo/cam01_lite.mp4\n    start_offset_s: 0.0\n' >>"$SIM_MANIFEST"
+  fi
+else
+  echo "  SKIP_REPLAY=1: nothing is recorded; perception re-reads the segments already on Kafka"
 fi
 T0="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "  run started $T0"
@@ -188,13 +197,17 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 grep -q "Setting newly assigned partitions" "$RUN/logs/perception.log" || die "perception did not start (see $RUN/logs/perception.log)"
-echo "  perception is consuming; waiting 70 s so ingestion picks up the cameras"
-sleep 70
-dksh "docker start vms-camera-sim >/dev/null" || dksh "COMPOSE_PROFILES=infra,tools $COMPOSE_CMD up -d --no-deps camera-sim"
-date -u +%Y-%m-%dT%H:%M:%SZ >"$RUN/last_replay_start"
-echo "  simulator started ($(cat "$RUN/last_replay_start")); playing for ${REPLAY_SECONDS} s"
-for s in $(seq 60 60 "$REPLAY_SECONDS"); do sleep 60; echo "  ${s}s: perception lag $(lag perception)"; done
-sleep $((REPLAY_SECONDS % 60))
+if [ "$SKIP_REPLAY" != 1 ]; then
+  echo "  perception is consuming; waiting 70 s so ingestion picks up the cameras"
+  sleep 70
+  dksh "docker start vms-camera-sim >/dev/null" || dksh "COMPOSE_PROFILES=infra,tools $COMPOSE_CMD up -d --no-deps camera-sim"
+  date -u +%Y-%m-%dT%H:%M:%SZ >"$RUN/last_replay_start"
+  echo "  simulator started ($(cat "$RUN/last_replay_start")); playing for ${REPLAY_SECONDS} s"
+  for s in $(seq 60 60 "$REPLAY_SECONDS"); do sleep 60; echo "  ${s}s: perception lag $(lag perception)"; done
+  sleep $((REPLAY_SECONDS % 60))
+else
+  echo "  perception is consuming (lag $(lag perception))"
+fi
 
 say "4/6 Draining"
 dksh "docker stop vms-camera-sim >/dev/null"
